@@ -23,6 +23,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" "$f" --title "LensBridge $v" --notes-file CHANGELOG.md
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/setupinstaller.exe"
           sha=$(sha256sum "$f" | cut -d' ' -f1); size=$(stat -c %s "$f")
+          if [ -z "$DISPATCH_TOKEN" ]; then echo "::warning::DOWNLOAD_WEB_TOKEN belum diset"; exit 0; fi
           GH_TOKEN="$DISPATCH_TOKEN" gh api "repos/${{ vars.DOWNLOAD_WEB_REPO }}/dispatches" \
             -f event_type=desktop-release \
             -f "client_payload[version]=$v" -f "client_payload[url]=$url" \
