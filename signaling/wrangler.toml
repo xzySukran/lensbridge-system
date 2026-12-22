@@ -25,7 +25,7 @@ new_sqlite_classes = ["Room"]
 STUN_URLS = "stun:stun.cloudflare.com:3478"
 # Halaman browser yang boleh memakai server ini (pisahkan dengan koma). Kosong = semua.
 # Aplikasi PC tidak mengirim Origin, jadi tidak terpengaruh.
-ALLOWED_ORIGINS = "https://lensbridge-cam.GANTI-AKUN.workers.dev"
+ALLOWED_ORIGINS = "https://lensbridge-cam.system-project.workers.dev"
 
 # TURN opsional (Cloudflare Realtime, gratis 1.000 GB/bulan). Buat TURN key di dashboard
 # (Realtime › TURN), lalu:
