@@ -19,7 +19,7 @@ jobs:
       - name: Unit tests
         run: cargo test -p lensbridge-signaling 2>&1 | tee /tmp/step.log
       - name: Install worker-build
-        run: cargo install worker-build@0.9 2>&1 | tee /tmp/step.log
+        run: cargo install worker-build@^0.9 2>&1 | tee /tmp/step.log
       - name: Deploy to Cloudflare
         run: npx -y wrangler@4 deploy 2>&1 | tee /tmp/step.log
         env:
