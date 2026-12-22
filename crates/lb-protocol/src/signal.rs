@@ -117,6 +117,10 @@ pub enum Secure {
         route: Option<String>,
         #[serde(default)]
         rtt_ms: Option<f32>,
+        /// How the phone is physically held (motion sensor): `portrait`,
+        /// `landscape-cw` or `landscape-ccw` (top of the phone pointing right/left).
+        #[serde(default)]
+        orientation: Option<String>,
     },
     Bye,
 }

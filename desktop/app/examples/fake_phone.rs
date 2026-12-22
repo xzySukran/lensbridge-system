@@ -51,10 +51,23 @@ impl PeerConnectionEventHandler for H {
     }
 }
 
-const W: usize = 1280;
-const HGT: usize = 720;
+// Size of the fake camera (override with FAKE_SIZE=720x1280 for a portrait phone).
+static SIZE: std::sync::LazyLock<(usize, usize)> = std::sync::LazyLock::new(|| {
+    std::env::var("FAKE_SIZE")
+        .ok()
+        .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+        .unwrap_or((1280, 720))
+});
+// Optional still picture (raw I420 of SIZE) instead of the moving test pattern.
+static IMAGE: std::sync::LazyLock<Option<Vec<u8>>> =
+    std::sync::LazyLock::new(|| std::env::var("FAKE_IMAGE").ok().and_then(|p| std::fs::read(p).ok()));
 
+#[allow(non_snake_case)]
 fn synthetic_frame(n: usize) -> YUVBuffer {
+    let (W, HGT) = *SIZE;
+    if let Some(img) = IMAGE.as_ref().filter(|i| i.len() == W * HGT * 3 / 2) {
+        return YUVBuffer::from_vec(img.clone(), W, HGT);
+    }
     let mut buf = vec![0u8; W * HGT * 3 / 2];
     let (y, uv) = buf.split_at_mut(W * HGT);
     for row in 0..HGT {
@@ -204,8 +217,10 @@ async fn main() -> Result<()> {
                     println!("peer state: {s}");
                     if s == RTCPeerConnectionState::Connected && connected_at.is_none() {
                         connected_at = Some(Instant::now());
-                        let status = Secure::Status { camera: Some("environment".into()), width: Some(W as u32), height: Some(HGT as u32),
-                            fps: Some(30.0), device: Some("fake-phone".into()), route: Some("host".into()), rtt_ms: Some(1.0) };
+                        let (w, h) = *SIZE;
+                        let orientation = std::env::var("FAKE_ORIENT").unwrap_or_else(|_| "portrait".into());
+                        let status = Secure::Status { camera: Some("environment".into()), width: Some(w as u32), height: Some(h as u32),
+                            fps: Some(30.0), device: Some("fake-phone".into()), route: Some("host".into()), rtt_ms: Some(1.0), orientation: Some(orientation) };
                         ws.send(seal(&mut chan, &status)?).await?;
                     }
                     if s == RTCPeerConnectionState::Failed { bail!("ICE failed"); }

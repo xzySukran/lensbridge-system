@@ -1,12 +1,22 @@
+//! Windows backend of the installer: files, camera driver, firewall rule, shortcuts,
+//! "Apps & features" entry.
+use crate::{
+    steps::{Backend, Mode, Options, Step},
+    APP_NAME, VERSION,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
 use windows::{
-    core::{Interface, HSTRING, PCWSTR},
+    core::{Interface, BSTR, HSTRING, PCWSTR},
     Win32::{
-        Foundation::{ERROR_SUCCESS, WIN32_ERROR},
+        Foundation::{ERROR_SUCCESS, VARIANT_TRUE, WIN32_ERROR},
+        NetworkManagement::WindowsFirewall::{
+            INetFwPolicy2, INetFwRule, NetFwPolicy2, NetFwRule, NET_FW_ACTION_ALLOW, NET_FW_IP_PROTOCOL_ANY,
+            NET_FW_PROFILE2_ALL, NET_FW_RULE_DIR_IN,
+        },
         Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT},
         System::{
             Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
@@ -22,60 +32,27 @@ use windows::{
     },
 };
 
-const APP_NAME: &str = "LensBridge";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PUBLISHER: &str = "LensBridge";
 const APP_EXE: &str = "lensbridge.exe";
 const VCAM_DLL: &str = "lensbridge_vcam.dll";
 const UNINSTALLER: &str = "uninstall.exe";
 const UNINSTALL_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LensBridge";
+const FIREWALL_RULE: &str = "LensBridge";
 /// Windows 11 – required by MFCreateVirtualCamera.
 const MIN_BUILD: u32 = 22000;
 
-static APP_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lensbridge.exe"));
-static DLL_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lensbridge_vcam.dll"));
+static APP_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lensbridge.exe.z"));
+static DLL_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lensbridge_vcam.dll.z"));
 
-struct Ui {
-    silent: bool,
-}
-
-impl Ui {
-    fn msg(&self, text: &str, flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) -> bool {
-        if self.silent {
-            return true;
-        }
-        let title = HSTRING::from(format!("{APP_NAME} {VERSION}"));
-        unsafe { MessageBoxW(None, &HSTRING::from(text), &title, flags) == IDYES }
-    }
-    fn ask(&self, text: &str) -> bool {
-        self.msg(text, MB_YESNO | MB_ICONQUESTION)
-    }
-    fn info(&self, text: &str) {
-        self.msg(text, MB_OK | MB_ICONINFORMATION);
-    }
-    fn error(&self, text: &str) {
-        self.msg(text, MB_OK | MB_ICONERROR);
-    }
-}
-
-pub fn run(args: Vec<String>) -> i32 {
-    let silent = args.iter().any(|a| a.eq_ignore_ascii_case("/S") || a == "--silent");
-    let ui = Ui { silent };
-    let result = if args.iter().any(|a| a == "--uninstall") { uninstall(&ui) } else { install(&ui) };
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            ui.error(&format!("Gagal: {e}"));
-            1
-        }
-    }
+fn unpack(z: &[u8], what: &str) -> Result<Vec<u8>, String> {
+    miniz_oxide::inflate::decompress_to_vec(z).map_err(|e| format!("{what} rusak di dalam installer: {e:?}"))
 }
 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
-fn install_dir() -> PathBuf {
+fn install_path() -> PathBuf {
     let pf = std::env::var("ProgramW6432").or_else(|_| std::env::var("ProgramFiles")).unwrap_or_else(|_| "C:\\Program Files".into());
     PathBuf::from(pf).join(APP_NAME)
 }
@@ -210,65 +187,68 @@ fn launch_unelevated(exe: &Path) {
         .spawn();
 }
 
-// ---------------------------------------------------------------------------
-// install / uninstall
-// ---------------------------------------------------------------------------
 
-fn install(ui: &Ui) -> Result<(), String> {
-    if cfg!(payload_missing) || APP_BYTES.is_empty() || DLL_BYTES.is_empty() {
-        return Err("installer ini dibuat tanpa file aplikasi (build tidak lengkap).".into());
-    }
-    let build = windows_build();
-    if build != 0 && build < MIN_BUILD {
-        return Err(format!(
-            "{APP_NAME} membutuhkan Windows 11 (build {MIN_BUILD}+) untuk kamera virtual. PC ini: build {build}."
-        ));
-    }
-    let dir = install_dir();
-    let upgrading = dir.join(APP_EXE).exists();
-    let question = if upgrading {
-        format!("Perbarui {APP_NAME} ke versi {VERSION}?\n\nAplikasi yang sedang berjalan akan ditutup.")
-    } else {
-        format!(
-            "Instal {APP_NAME} {VERSION}?\n\n• Aplikasi Control Panel\n• Driver kamera virtual \"LensBridge Camera\"\n\nLokasi: {}",
-            dir.display()
-        )
-    };
-    if !ui.ask(&question) {
-        return Ok(());
-    }
+fn desktop_link() -> PathBuf {
+    let public = std::env::var("PUBLIC").unwrap_or_else(|_| "C:\\Users\\Public".into());
+    PathBuf::from(public).join("Desktop").join(format!("{APP_NAME}.lnk"))
+}
 
-    stop_app();
-    fs::create_dir_all(&dir).map_err(|e| format!("membuat {}: {e}", dir.display()))?;
-    let dll = dir.join(VCAM_DLL);
-    if dll.exists() {
-        let _ = regsvr32(&dll, true);
+fn com_init() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
     }
-    write_replace(&dir.join(APP_EXE), APP_BYTES)?;
-    write_replace(&dll, DLL_BYTES)?;
-    // keep a copy of ourselves as the uninstaller
-    if let Ok(me) = std::env::current_exe() {
-        let un = dir.join(UNINSTALLER);
-        if me != un {
-            let bytes = fs::read(&me).map_err(|e| format!("menyalin uninstaller: {e}"))?;
-            write_replace(&un, &bytes)?;
+}
+
+/// Inbound allow rule for lensbridge.exe (all profiles, UDP+TCP), so the iPhone can reach
+/// the PC directly over Wi-Fi and Windows never shows the "allow access" prompt.
+fn firewall_add(app: &Path) -> Result<(), String> {
+    com_init();
+    unsafe {
+        let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        let rules = policy.Rules().map_err(|e| e.to_string())?;
+        while rules.Item(&BSTR::from(FIREWALL_RULE)).is_ok() {
+            rules.Remove(&BSTR::from(FIREWALL_RULE)).map_err(|e| e.to_string())?;
+        }
+        let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        rule.SetName(&BSTR::from(FIREWALL_RULE)).map_err(|e| e.to_string())?;
+        rule.SetDescription(&BSTR::from("Koneksi video langsung dari iPhone/iPad (WebRTC)")).map_err(|e| e.to_string())?;
+        rule.SetApplicationName(&BSTR::from(app.to_string_lossy().as_ref())).map_err(|e| e.to_string())?;
+        rule.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0).map_err(|e| e.to_string())?;
+        rule.SetDirection(NET_FW_RULE_DIR_IN).map_err(|e| e.to_string())?;
+        rule.SetAction(NET_FW_ACTION_ALLOW).map_err(|e| e.to_string())?;
+        rule.SetProfiles(NET_FW_PROFILE2_ALL.0).map_err(|e| e.to_string())?;
+        rule.SetGrouping(&BSTR::from(APP_NAME)).map_err(|e| e.to_string())?;
+        rule.SetEdgeTraversal(VARIANT_TRUE).map_err(|e| e.to_string())?;
+        rule.SetEnabled(VARIANT_TRUE).map_err(|e| e.to_string())?;
+        rules.Add(&rule).map_err(|e| e.to_string())
+    }
+}
+
+fn firewall_remove() {
+    com_init();
+    unsafe {
+        if let Ok(policy) = CoCreateInstance::<_, INetFwPolicy2>(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) {
+            if let Ok(rules) = policy.Rules() {
+                for _ in 0..8 {
+                    if rules.Remove(&BSTR::from(FIREWALL_RULE)).is_err() || rules.Item(&BSTR::from(FIREWALL_RULE)).is_err() {
+                        break;
+                    }
+                }
+            }
         }
     }
-    regsvr32(&dll, false)?;
+}
 
+fn register(dir: &Path) -> Result<(), String> {
     let app = dir.join(APP_EXE);
-    if let Err(e) = create_shortcut(&app, &start_menu_link()) {
-        eprintln!("shortcut: {e}"); // not fatal
-    }
-
-    let key = reg_key(UNINSTALL_KEY)?;
     let un = dir.join(UNINSTALLER);
-    let size_kb = ((APP_BYTES.len() + DLL_BYTES.len() * 2) / 1024) as u32;
+    let key = reg_key(UNINSTALL_KEY)?;
+    let size_kb = ((APP_Z.len() + DLL_Z.len()) * 3 / 1024) as u32;
     let r = (|| {
         reg_str(key, "DisplayName", APP_NAME)?;
         reg_str(key, "DisplayVersion", VERSION)?;
         reg_str(key, "Publisher", PUBLISHER)?;
-        reg_str(key, "DisplayIcon", &app.display().to_string())?;
+        reg_str(key, "DisplayIcon", &format!("{},0", app.display()))?;
         reg_str(key, "InstallLocation", &dir.display().to_string())?;
         reg_str(key, "UninstallString", &format!("\"{}\" --uninstall", un.display()))?;
         reg_str(key, "QuietUninstallString", &format!("\"{}\" --uninstall /S", un.display()))?;
@@ -279,39 +259,191 @@ fn install(ui: &Ui) -> Result<(), String> {
     unsafe {
         let _ = RegCloseKey(key);
     }
-    r?;
-
-    if !ui.silent && ui.ask(&format!("{APP_NAME} {VERSION} berhasil dipasang.\n\nBuka sekarang?")) {
-        launch_unelevated(&app);
-    }
-    Ok(())
+    r
 }
 
-fn uninstall(ui: &Ui) -> Result<(), String> {
-    if !ui.ask(&format!("Hapus {APP_NAME} beserta driver kamera virtualnya?")) {
-        return Ok(());
-    }
-    let dir = install_dir();
-    stop_app();
-    let dll = dir.join(VCAM_DLL);
-    if dll.exists() {
-        let _ = regsvr32(&dll, true);
-    }
-    let _ = fs::remove_file(start_menu_link());
-    unsafe {
-        let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(UNINSTALL_KEY));
-    }
-    for f in [APP_EXE, VCAM_DLL] {
-        let p = dir.join(f);
-        if fs::remove_file(&p).is_err() {
-            unsafe {
-                let _ = MoveFileExW(&hs(&p), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
-            }
+fn read_installed_version() -> Option<String> {
+    let mut buf = [0u16; 64];
+    let mut len = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &HSTRING::from(UNINSTALL_KEY),
+            &HSTRING::from("DisplayVersion"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    (r == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
+}
+
+/// `%APPDATA%\\LensBridge` and `%LOCALAPPDATA%\\LensBridge` of every profile on this PC
+/// (the uninstaller runs elevated, possibly as another administrator account).
+fn user_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for var in ["APPDATA", "LOCALAPPDATA"] {
+        if let Ok(v) = std::env::var(var) {
+            dirs.push(PathBuf::from(v).join(APP_NAME));
         }
     }
-    // the running uninstall.exe cannot delete itself: let cmd remove the folder after we exit
-    let script = format!("timeout /T 2 /NOBREAK >NUL & rmdir /S /Q \"{}\"", dir.display());
-    let _ = hidden(Command::new(system32("cmd.exe")).args(["/C", &script])).spawn();
-    ui.info(&format!("{APP_NAME} telah dihapus.\nPengaturan pengguna tetap ada di %APPDATA%\\LensBridge."));
-    Ok(())
+    let users = std::env::var("PUBLIC")
+        .ok()
+        .and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("C:\\Users"));
+    if let Ok(rd) = fs::read_dir(users) {
+        for e in rd.flatten() {
+            let base = e.path().join("AppData");
+            dirs.push(base.join("Roaming").join(APP_NAME));
+            dirs.push(base.join("Local").join(APP_NAME));
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+pub struct Windows;
+
+impl Backend for Windows {
+    fn install_dir(&self) -> String {
+        install_path().display().to_string()
+    }
+
+    fn installed_version(&self) -> Option<String> {
+        install_path().join(APP_EXE).exists().then(read_installed_version).flatten()
+    }
+
+    fn step(&self, mode: Mode, step: Step, opts: &Options) -> Result<(), String> {
+        let dir = install_path();
+        let dll = dir.join(VCAM_DLL);
+        match (mode, step) {
+            (_, Step::Check) => {
+                if cfg!(payload_missing) || APP_Z.is_empty() || DLL_Z.is_empty() {
+                    return Err("installer ini dibuat tanpa file aplikasi (build tidak lengkap).".into());
+                }
+                let build = windows_build();
+                if build != 0 && build < MIN_BUILD {
+                    return Err(format!("{APP_NAME} membutuhkan Windows 11 (build {MIN_BUILD}+) untuk kamera virtual. PC ini: build {build}."));
+                }
+                Ok(())
+            }
+            (_, Step::StopApp) => {
+                stop_app();
+                Ok(())
+            }
+            (Mode::Install, Step::CopyFiles) => {
+                fs::create_dir_all(&dir).map_err(|e| format!("membuat {}: {e}", dir.display()))?;
+                if dll.exists() {
+                    let _ = regsvr32(&dll, true);
+                }
+                write_replace(&dir.join(APP_EXE), &unpack(APP_Z, APP_EXE)?)?;
+                write_replace(&dll, &unpack(DLL_Z, VCAM_DLL)?)?;
+                // keep a copy of ourselves as the uninstaller
+                if let Ok(me) = std::env::current_exe() {
+                    let un = dir.join(UNINSTALLER);
+                    if me != un {
+                        let bytes = fs::read(&me).map_err(|e| format!("menyalin uninstaller: {e}"))?;
+                        write_replace(&un, &bytes)?;
+                    }
+                }
+                Ok(())
+            }
+            (Mode::Install, Step::Driver) => regsvr32(&dll, false),
+            (Mode::Uninstall, Step::Driver) => {
+                if dll.exists() {
+                    let _ = regsvr32(&dll, true);
+                }
+                Ok(())
+            }
+            (Mode::Install, Step::Firewall) => firewall_add(&dir.join(APP_EXE)),
+            (Mode::Uninstall, Step::Firewall) => {
+                firewall_remove();
+                Ok(())
+            }
+            (Mode::Install, Step::Shortcuts) => {
+                let app = dir.join(APP_EXE);
+                create_shortcut(&app, &start_menu_link())?;
+                if opts.desktop_shortcut {
+                    let _ = create_shortcut(&app, &desktop_link()); // not fatal
+                } else {
+                    let _ = fs::remove_file(desktop_link());
+                }
+                Ok(())
+            }
+            (Mode::Uninstall, Step::Shortcuts) => {
+                let _ = fs::remove_file(start_menu_link());
+                let _ = fs::remove_file(desktop_link());
+                Ok(())
+            }
+            (Mode::Install, Step::Register) => register(&dir),
+            (Mode::Uninstall, Step::Register) => {
+                unsafe {
+                    let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(UNINSTALL_KEY));
+                }
+                Ok(())
+            }
+            (Mode::Uninstall, Step::RemoveFiles) => {
+                for f in [APP_EXE, VCAM_DLL] {
+                    let p = dir.join(f);
+                    if fs::remove_file(&p).is_err() {
+                        unsafe {
+                            let _ = MoveFileExW(&hs(&p), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+                        }
+                    }
+                }
+                // the running uninstall.exe cannot delete itself: let cmd remove the folder after we exit
+                let script = format!("timeout /T 3 /NOBREAK >NUL & rmdir /S /Q \"{}\"", dir.display());
+                let _ = hidden(Command::new(system32("cmd.exe")).args(["/C", &script])).spawn();
+                Ok(())
+            }
+            (Mode::Uninstall, Step::RemoveUserData) => {
+                for d in user_data_dirs() {
+                    if d.exists() {
+                        let _ = fs::remove_dir_all(&d);
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn launch(&self) {
+        launch_unelevated(&install_path().join(APP_EXE));
+    }
+}
+
+/// Installer without the graphical window (used when OpenGL is unavailable).
+pub fn fallback(b: &dyn Backend, mode: Mode) -> i32 {
+    let title = HSTRING::from(format!("{APP_NAME} {VERSION}"));
+    let ask = |t: &str| unsafe { MessageBoxW(None, &HSTRING::from(t), &title, MB_YESNO | MB_ICONQUESTION) == IDYES };
+    let say = |t: &str, err: bool| unsafe {
+        MessageBoxW(None, &HSTRING::from(t), &title, MB_OK | if err { MB_ICONERROR } else { MB_ICONINFORMATION });
+    };
+    let q = match mode {
+        Mode::Install => format!("Pasang {APP_NAME} {VERSION}?\n\n• Aplikasi Control Panel\n• Kamera virtual \"LensBridge Camera\"\n• Izin Windows Firewall"),
+        Mode::Uninstall => format!("Hapus {APP_NAME} beserta kamera virtual dan semua datanya?"),
+    };
+    if !ask(&q) {
+        return 0;
+    }
+    let opts = Options { desktop_shortcut: true, firewall: true, launch: false, remove_data: true };
+    match crate::steps::run(b, mode, &opts, &mut |_, _| {}) {
+        Ok(()) => {
+            if mode == Mode::Install {
+                if ask(&format!("{APP_NAME} berhasil dipasang.\n\nBuka sekarang?")) {
+                    b.launch();
+                }
+            } else {
+                say(&format!("{APP_NAME} telah dihapus."), false);
+            }
+            0
+        }
+        Err(e) => {
+            say(&format!("Gagal: {e}"), true);
+            1
+        }
+    }
 }

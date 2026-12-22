@@ -30,6 +30,8 @@ pub struct Config {
     pub update_url: String,
     /// Resolution / frame rate / quality sent to the phone.
     pub video: VideoSettings,
+    /// Orientation and beauty effects applied on the PC.
+    pub look: crate::look::Look,
 }
 
 impl Default for Config {
@@ -39,6 +41,7 @@ impl Default for Config {
             phone_url: DEFAULT_PHONE_URL.to_string(),
             update_url: DEFAULT_UPDATE_URL.to_string(),
             video: VideoSettings::default(),
+            look: crate::look::Look::default(),
         }
     }
 }

@@ -13,7 +13,10 @@ use lb_protocol::{
     PROTOCOL_VERSION,
 };
 use parking_lot::Mutex;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 use tokio::{
     sync::mpsc::{unbounded_channel, UnboundedReceiver},
     time::Instant,
@@ -51,6 +54,7 @@ pub struct RemoteInfo {
     pub fps: Option<f32>,
     pub route: Option<String>,
     pub rtt_ms: Option<f32>,
+    pub orientation: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,7 +125,7 @@ pub fn phone_url(server_url: &str) -> String {
     format!("{scheme}://{host}/")
 }
 
-type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+use crate::net::Ws;
 
 /// Runs until `Command::Shutdown`. Reconnects automatically.
 pub async fn run(mut server_url: String, video: VideoPipeline, shared: Arc<Shared>, mut cmds: UnboundedReceiver<Command>) {
@@ -135,13 +139,13 @@ pub async fn run(mut server_url: String, video: VideoPipeline, shared: Arc<Share
             u.phone = PhoneState::Waiting;
         });
         let connect_url = with_query(&server_url, &lb_protocol::signal::host_query());
-        let outcome = match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(connect_url.as_str())).await {
-            Ok(Ok((ws, _))) => {
+        let outcome = match tokio::time::timeout(Duration::from_secs(25), crate::net::connect_ws(&connect_url)).await {
+            Ok(Ok(ws)) => {
                 backoff = Duration::from_secs(1);
                 let mut s = Session::new(ws, video.clone(), shared.clone());
                 s.run(&mut cmds).await
             }
-            Ok(Err(e)) => Outcome::Disconnected(e.to_string()),
+            Ok(Err(e)) => Outcome::Disconnected(format!("{e:#}")),
             Err(_) => Outcome::Disconnected("timeout".into()),
         };
         match outcome {
@@ -441,6 +445,9 @@ impl Session {
                 }
                 let peer = self.peer.clone().unwrap();
                 let answer = peer.answer(sdp).await?;
+                // ask the phone's encoder to start near the target bitrate (sharp from the first second)
+                let kbps = self.shared.settings.lock().bitrate() / 1000;
+                let answer = crate::rtc::with_start_bitrate(&answer, kbps);
                 self.send_secure(&Secure::Answer { sdp: answer }).await?;
             }
             Secure::Ice { candidate, sdp_mid, sdp_m_line_index } => {
@@ -448,7 +455,19 @@ impl Session {
                     p.add_remote_candidate(candidate, sdp_mid, sdp_m_line_index).await;
                 }
             }
-            Secure::Status { camera, width, height, fps, device, route, rtt_ms } => {
+            Secure::Status { camera, width, height, fps, device, route, rtt_ms, orientation } => {
+                if let Some(rtt) = rtt_ms {
+                    self.video.rtt_ms.store(rtt.round() as u32, Ordering::Relaxed);
+                }
+                {
+                    let mut ph = self.video.phone.lock();
+                    if let Some(o) = &orientation {
+                        ph.0 = crate::look::PhoneOrientation::parse(o);
+                    }
+                    if let Some(c) = &camera {
+                        ph.1 = c == "user";
+                    }
+                }
                 self.shared.update(|u| {
                     let r = &mut u.remote;
                     r.camera = camera.or(r.camera.take());
@@ -458,6 +477,7 @@ impl Session {
                     r.device = device.or(r.device.take());
                     r.route = route.or(r.route.take());
                     r.rtt_ms = rtt_ms.or(r.rtt_ms);
+                    r.orientation = orientation.or(r.orientation.take());
                 });
             }
             Secure::Bye => {

@@ -4,6 +4,8 @@
 mod config;
 mod h264;
 mod jitter;
+mod look;
+mod net;
 mod rtc;
 mod session;
 mod update;
@@ -79,7 +81,7 @@ fn main() {
     tracing::info!("LensBridge {} – server {}", env!("CARGO_PKG_VERSION"), cfg.server_url);
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().expect("tokio runtime");
-    let video = VideoPipeline::start(make_sink());
+    let video = VideoPipeline::start(make_sink(), cfg.look.clone());
     let shared = Shared::new(&cfg.server_url, &cfg.effective_phone_url(), cfg.video.clone());
     {
         // background update check (download-web/latest.json)
@@ -106,6 +108,17 @@ fn main() {
     #[cfg(not(any(windows, feature = "check-windows")))]
     let vcam_status: Result<String, String> = Err("hanya tersedia di Windows 11".into());
 
+    // Test hook for automated UI screenshots: write the pairing code + PIN to a file.
+    if let Ok(path) = std::env::var("LB_TEST_PAIRING_FILE") {
+        let shared = shared.clone();
+        std::thread::spawn(move || loop {
+            let u = shared.ui.lock().clone();
+            if let (Some(c), Some(p)) = (&u.code, &u.pin) {
+                let _ = std::fs::write(&path, format!("{c} {p}"));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        });
+    }
     if args.headless {
         run_headless(&rt, &shared, &video, &cmd_tx);
     } else if let Err(e) = ui::run(shared, video, cmd_tx.clone(), vcam_status, cfg) {

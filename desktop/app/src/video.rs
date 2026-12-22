@@ -5,12 +5,13 @@
 //!   newer frames are already queued the scaling/output of the stale one is skipped;
 //! * the queue is tiny; if it overflows we drop and ask for a keyframe instead of
 //!   building up delay.
+use crate::look::{self, Look, PhoneOrientation, Scratch};
 use lb_frame::scale::I420;
 use openh264::{decoder::Decoder, formats::YUVSource};
 use parking_lot::Mutex;
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc,
     },
@@ -19,16 +20,20 @@ use std::{
 
 pub const PREVIEW_W: usize = 384;
 
-/// Where decoded frames go (the virtual camera on Windows).
+/// Where processed frames go (the virtual camera on Windows).
 pub trait FrameSink: Send {
-    fn submit(&mut self, img: &I420<'_>, timestamp_us: u64);
+    /// Output size wanted right now, or `None` when nobody is using the camera
+    /// (then only the small preview is rendered, to save CPU).
+    fn target(&mut self) -> Option<(u32, u32)>;
+    /// One NV12 frame of the size returned by [`target`](Self::target).
+    fn submit(&mut self, nv12: &[u8], width: u32, height: u32, timestamp_us: u64);
     /// Called ~10x/s even without frames (heartbeats, reconnecting the mapping).
     fn tick(&mut self) {}
     /// Human-readable status for the control panel.
     fn status(&self) -> String;
 }
 
-/// Sink used on non-Windows platforms and in headless tests.
+/// Sink used on non-Windows platforms and in headless tests (renders 1280x720).
 #[cfg_attr(any(windows, feature = "check-windows"), allow(dead_code))]
 #[derive(Default)]
 pub struct NullSink {
@@ -36,7 +41,10 @@ pub struct NullSink {
 }
 
 impl FrameSink for NullSink {
-    fn submit(&mut self, _img: &I420<'_>, _ts: u64) {
+    fn target(&mut self) -> Option<(u32, u32)> {
+        Some((1280, 720))
+    }
+    fn submit(&mut self, _nv12: &[u8], _w: u32, _h: u32, _ts: u64) {
         self.frames += 1;
     }
     fn status(&self) -> String {
@@ -59,6 +67,8 @@ pub struct VideoStats {
     pub decode_errors: u64,
     /// Average time from "last RTP packet of the frame received" to "frame in sink".
     pub pipeline_ms: f32,
+    /// Average time spent on orientation + beauty effects.
+    pub effects_ms: f32,
     pub last_frame: Option<Instant>,
     pub sink_status: String,
 }
@@ -79,10 +89,16 @@ pub struct VideoPipeline {
     pub preview: Arc<Mutex<Preview>>,
     /// Set when the receiver needs an IDR (decoder error / overflow).
     pub need_keyframe: Arc<AtomicBool>,
+    /// Orientation / beauty settings from the control panel.
+    pub look: Arc<Mutex<Look>>,
+    /// Phone orientation (motion sensor) and whether the front camera is used.
+    pub phone: Arc<Mutex<(PhoneOrientation, bool)>>,
+    /// Round-trip time reported by the phone (ms), used to size the loss-recovery wait.
+    pub rtt_ms: Arc<AtomicU32>,
 }
 
 impl VideoPipeline {
-    pub fn start(sink: Box<dyn FrameSink>) -> Self {
+    pub fn start(sink: Box<dyn FrameSink>, look: Look) -> Self {
         let (tx, rx) = sync_channel(6);
         let p = Self {
             tx,
@@ -90,6 +106,9 @@ impl VideoPipeline {
             stats: Arc::new(Mutex::new(VideoStats::default())),
             preview: Arc::new(Mutex::new(Preview::default())),
             need_keyframe: Arc::new(AtomicBool::new(false)),
+            look: Arc::new(Mutex::new(look)),
+            phone: Arc::new(Mutex::new((PhoneOrientation::Unknown, false))),
+            rtt_ms: Arc::new(AtomicU32::new(0)),
         };
         let worker = p.clone();
         std::thread::Builder::new()
@@ -123,6 +142,9 @@ impl VideoPipeline {
         let mut fps_window: (Instant, u64) = (Instant::now(), 0);
         let mut preview_counter = 0u32;
         let mut last_tick = Instant::now();
+        let mut out = Vec::new();
+        let mut small = Vec::new();
+        let mut scratch = Scratch::default();
         loop {
             let msg = match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(m) => m,
@@ -159,10 +181,27 @@ impl VideoPipeline {
                     s.last_frame = Some(Instant::now());
                     drop(s);
                     if backlog == 0 {
-                        sink.submit(&img, start.elapsed().as_micros() as u64);
+                        let look_now = self.look.lock().clone();
+                        let (phone, front) = *self.phone.lock();
                         preview_counter += 1;
-                        if preview_counter.is_multiple_of(3) {
-                            self.update_preview(&img);
+                        let want_preview = preview_counter.is_multiple_of(3);
+                        let t = Instant::now();
+                        if let Some((ow, oh)) = sink.target() {
+                            let (ow, oh) = (ow as usize, oh as usize);
+                            out.resize(ow * oh * 3 / 2, 0);
+                            look::render(&img, &look_now, phone, front, &mut out, ow, oh, &mut scratch);
+                            let fx = t.elapsed().as_secs_f32() * 1000.0;
+                            sink.submit(&out, ow as u32, oh as u32, start.elapsed().as_micros() as u64);
+                            if want_preview {
+                                self.set_preview(&out, ow, oh);
+                            }
+                            let mut s = self.stats.lock();
+                            s.effects_ms = if s.effects_ms == 0.0 { fx } else { s.effects_ms * 0.9 + fx * 0.1 };
+                        } else if want_preview {
+                            let (pw, ph) = (PREVIEW_W, PREVIEW_W * 9 / 16);
+                            small.resize(pw * ph * 3 / 2, 0);
+                            look::render(&img, &look_now, phone, front, &mut small, pw, ph, &mut scratch);
+                            self.set_preview(&small, pw, ph);
                         }
                         let ms = received.elapsed().as_secs_f32() * 1000.0;
                         let mut s = self.stats.lock();
@@ -189,33 +228,13 @@ impl VideoPipeline {
         }
     }
 
-    /// Small RGBA thumbnail for the control panel (nearest sampling, BT.601 limited range).
-    fn update_preview(&self, img: &I420<'_>) {
-        let pw = PREVIEW_W.min(img.width);
-        let ph = ((img.height * pw) / img.width.max(1)).max(1);
-        let mut out = vec![0u8; pw * ph * 4];
-        for py in 0..ph {
-            let sy = py * img.height / ph;
-            for px in 0..pw {
-                let sx = px * img.width / pw;
-                let y = img.y[sy * img.stride_y + sx] as i32 - 16;
-                let u = img.u[(sy / 2) * img.stride_uv + sx / 2] as i32 - 128;
-                let v = img.v[(sy / 2) * img.stride_uv + sx / 2] as i32 - 128;
-                let c = 298 * y;
-                let r = (c + 409 * v + 128) >> 8;
-                let g = (c - 100 * u - 208 * v + 128) >> 8;
-                let b = (c + 516 * u + 128) >> 8;
-                let o = (py * pw + px) * 4;
-                out[o] = r.clamp(0, 255) as u8;
-                out[o + 1] = g.clamp(0, 255) as u8;
-                out[o + 2] = b.clamp(0, 255) as u8;
-                out[o + 3] = 255;
-            }
-        }
+    /// Small RGBA thumbnail of exactly what the camera apps receive.
+    fn set_preview(&self, nv12: &[u8], w: usize, h: usize) {
+        let (pw, ph, rgba) = look::nv12_to_rgba_thumb(nv12, w, h, PREVIEW_W);
         let mut p = self.preview.lock();
         p.width = pw;
         p.height = ph;
-        p.rgba = out;
+        p.rgba = rgba;
         p.generation += 1;
     }
 }

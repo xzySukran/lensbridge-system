@@ -2,7 +2,7 @@
 //! * registering the session-lifetime virtual camera (Windows 11 `MFCreateVirtualCamera`),
 //! * the shared-memory frame sink that feeds `lensbridge_vcam.dll`.
 use crate::video::FrameSink;
-use lb_frame::{scale::i420_to_nv12_fit, scale::I420, FrameShm, SHM_NAME_GLOBAL, SHM_NAME_LOCAL, TOTAL_BYTES};
+use lb_frame::{FrameShm, SHM_NAME_GLOBAL, SHM_NAME_LOCAL, TOTAL_BYTES};
 use std::{
     sync::mpsc,
     thread::JoinHandle,
@@ -190,14 +190,20 @@ impl ShmSink {
 }
 
 impl FrameSink for ShmSink {
-    fn submit(&mut self, img: &I420<'_>, timestamp_us: u64) {
+    fn target(&mut self) -> Option<(u32, u32)> {
         self.ensure();
+        let m = self.map.as_ref()?;
+        // no application is using the camera: only the preview is rendered (saves CPU)
+        m.shm.consumer_active().then(|| m.shm.requested())
+    }
+
+    fn submit(&mut self, nv12: &[u8], w: u32, h: u32, timestamp_us: u64) {
         let Some(m) = &self.map else { return };
-        if !m.shm.consumer_active() {
-            return; // no application is using the camera: save CPU
+        if m.shm.requested() != (w, h) {
+            return; // the app switched resolution in between; the next frame will match
         }
-        let (w, h) = m.shm.requested();
-        m.shm.write_frame(w, h, timestamp_us, |buf| i420_to_nv12_fit(img, buf, w as usize, h as usize));
+        let len = lb_frame::nv12_size(w, h);
+        m.shm.write_frame(w, h, timestamp_us, |buf| buf[..len].copy_from_slice(&nv12[..len]));
         self.frames += 1;
     }
 

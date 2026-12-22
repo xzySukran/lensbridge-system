@@ -1,6 +1,7 @@
 //! Control panel (egui), iVCam-style: pair once, then tune resolution / frame rate / quality.
 use crate::{
     config::{normalize_page_url, normalize_server_url, Config},
+    look::{Framing, Look, PhoneOrientation},
     session::{Command, PhoneState, ServerState, Shared},
     video::VideoPipeline,
 };
@@ -31,6 +32,9 @@ pub struct ControlPanel {
     preview: Option<TextureHandle>,
     preview_gen: u64,
     qr: Option<(String, TextureHandle)>,
+    logo: Option<TextureHandle>,
+    /// Look changed but not written to disk yet (sliders are saved when released).
+    look_dirty: Option<std::time::Instant>,
 }
 
 impl ControlPanel {
@@ -58,6 +62,8 @@ impl ControlPanel {
             preview: None,
             preview_gen: 0,
             qr: None,
+            logo: None,
+            look_dirty: None,
         }
     }
 
@@ -208,6 +214,119 @@ impl ControlPanel {
         );
         self.set_video(v);
     }
+
+    fn set_look(&mut self, l: Look) {
+        let mut cur = self.video.look.lock();
+        if *cur != l {
+            *cur = l.clone();
+            drop(cur);
+            self.config.look = l;
+            self.look_dirty = Some(std::time::Instant::now());
+        }
+    }
+
+    fn save_look_if_idle(&mut self, ui: &egui::Ui) {
+        if let Some(t) = self.look_dirty {
+            if !ui.ctx().input(|i| i.pointer.any_down()) && t.elapsed() > Duration::from_millis(400) {
+                self.config.save();
+                self.look_dirty = None;
+            }
+        }
+    }
+
+    /// Orientation (portrait/landscape, rotate, mirror, framing) and beauty effects.
+    fn look_panel(&mut self, ui: &mut egui::Ui, st: &crate::session::UiState, vstats: &crate::video::VideoStats) {
+        let mut l = self.video.look.lock().clone();
+        let phone = st.remote.orientation.as_deref().map(PhoneOrientation::parse).unwrap_or_default();
+        egui::Frame::group(ui.style()).inner_margin(14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.columns(2, |cols| {
+                // ---- orientation ----
+                let ui = &mut cols[0];
+                ui.label(RichText::new("Orientasi").strong());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let video_portrait = vstats.height > vstats.width;
+                    let held = match phone {
+                        PhoneOrientation::Portrait => "iPhone: tegak (portrait)",
+                        PhoneOrientation::LandscapeCw | PhoneOrientation::LandscapeCcw => "iPhone: miring (landscape)",
+                        PhoneOrientation::Unknown if vstats.width == 0 => "iPhone: –",
+                        PhoneOrientation::Unknown if video_portrait => "iPhone: portrait",
+                        PhoneOrientation::Unknown => "iPhone: landscape",
+                    };
+                    chip(ui, held, if phone.is_landscape() || (!video_portrait && vstats.width > 0) { ACCENT } else { MUTED });
+                    if vstats.width > 0 {
+                        ui.label(RichText::new(format!("video {}×{}", vstats.width, vstats.height)).size(12.0).color(MUTED));
+                    }
+                });
+                ui.add_space(6.0);
+                let land = ui
+                    .add(egui::Button::selectable(l.landscape, RichText::new("Landscape-kan").strong()).min_size(egui::vec2(170.0, 30.0)))
+                    .on_hover_text("Hasil kamera selalu mendatar dan memenuhi layar: diputar otomatis bila iPhone dimiringkan dengan kunci rotasi aktif, atau dipotong rapi bila iPhone tegak.");
+                if land.clicked() {
+                    l.landscape = !l.landscape;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Putar 90°").on_hover_text("Putar gambar searah jarum jam").clicked() {
+                        l.rotate = (l.rotate + 90) % 360;
+                    }
+                    if ui.add(egui::Button::selectable(l.mirror, "Cermin")).clicked() {
+                        l.mirror = !l.mirror;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Bingkai");
+                    egui::ComboBox::from_id_salt("framing").width(160.0).selected_text(l.framing.label()).show_ui(ui, |ui| {
+                        for f in Framing::ALL {
+                            ui.selectable_value(&mut l.framing, f, f.label());
+                        }
+                    });
+                });
+                if l.rotate != 0 {
+                    ui.label(RichText::new(format!("Diputar {}°", l.rotate)).size(12.0).color(MUTED));
+                }
+
+                // ---- beauty ----
+                let ui = &mut cols[1];
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Percantik").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Reset").clicked() {
+                            l = l.with_beauty_of(&Look::default());
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (name, p) in Look::presets() {
+                        if ui.add(egui::Button::selectable(l.same_beauty(&p), name)).clicked() {
+                            l = l.with_beauty_of(&p);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                egui::Grid::new("beauty").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    let row = |ui: &mut egui::Ui, label: &str, v: &mut i32, r: std::ops::RangeInclusive<i32>| {
+                        ui.label(label);
+                        ui.add(egui::Slider::new(v, r).trailing_fill(true));
+                        ui.end_row();
+                    };
+                    let mut smooth = l.smooth as i32;
+                    row(ui, "Haluskan kulit", &mut smooth, 0..=100);
+                    l.smooth = smooth as u32;
+                    row(ui, "Kecerahan", &mut l.brightness, -50..=50);
+                    row(ui, "Kontras", &mut l.contrast, -50..=50);
+                    row(ui, "Saturasi", &mut l.saturation, -100..=100);
+                    row(ui, "Kehangatan", &mut l.warmth, -50..=50);
+                });
+                if vstats.effects_ms > 0.0 {
+                    ui.label(RichText::new(format!("efek {:.1} ms/frame", vstats.effects_ms)).size(11.5).color(MUTED));
+                }
+            });
+        });
+        self.set_look(l);
+        self.save_look_if_idle(ui);
+    }
 }
 
 fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -233,6 +352,11 @@ impl eframe::App for ControlPanel {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 // ---------------- header ----------------
                 ui.horizontal(|ui| {
+                    let logo = self.logo.get_or_insert_with(|| {
+                        let img = image_from_png(include_bytes!("../../assets/icon-64.png"));
+                        ctx.load_texture("logo", img, TextureOptions::LINEAR)
+                    });
+                    ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(logo.id(), [28.0, 28.0])));
                     ui.heading(RichText::new("LensBridge").strong());
                     ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -283,7 +407,7 @@ impl eframe::App for ControlPanel {
                                     "relay" => "via TURN relay",
                                     _ => "P2P internet",
                                 };
-                                chip(ui, txt, if route == "relay" { MUTED } else { ACCENT });
+                                chip(ui, txt, if route == "host" { ACCENT } else { WARN });
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button(RichText::new("Putuskan").color(DANGER)).clicked() {
@@ -291,6 +415,15 @@ impl eframe::App for ControlPanel {
                                 }
                             });
                         });
+                        match st.remote.route.as_deref() {
+                            Some("host") | None => {}
+                            Some("relay") => {
+                                ui.label(RichText::new("Video lewat server relay: delay paling tinggi. Sambungkan iPhone dan PC ke Wi-Fi yang sama untuk hasil tercepat.").size(12.0).color(WARN));
+                            }
+                            Some(_) => {
+                                ui.label(RichText::new("Video lewat internet. Untuk delay terendah, sambungkan iPhone dan PC ke Wi-Fi yang sama (Wi-Fi tamu/kos kadang memblokir koneksi antar perangkat).").size(12.0).color(WARN));
+                            }
+                        }
                         return;
                     }
                     ui.label(RichText::new("1. Buka di Safari iPhone/iPad").color(MUTED));
@@ -383,6 +516,7 @@ impl eframe::App for ControlPanel {
                                 );
                                 let rtt = st.remote.rtt_ms.map(|r| format!("{r:.0} ms")).unwrap_or_else(|| "–".into());
                                 ui.label(RichText::new(format!("RTT {rtt} · proses PC {:.1} ms", vstats.pipeline_ms)).size(12.0).color(MUTED));
+                                ui.label(RichText::new("Pratinjau = gambar yang diterima Zoom/Meet/OBS").size(11.5).color(MUTED));
                             }
                         });
                     });
@@ -394,6 +528,10 @@ impl eframe::App for ControlPanel {
                     };
                     ui.label(RichText::new(format!("Output: {}", vstats.sink_status)).size(12.0).color(MUTED));
                 });
+
+                // ---------------- orientation + beauty ----------------
+                ui.add_space(8.0);
+                self.look_panel(ui, &st, &vstats);
             });
         });
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -409,9 +547,10 @@ pub fn run(
 ) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([780.0, 600.0])
-            .with_min_inner_size([660.0, 480.0])
-            .with_title("LensBridge – Control Panel"),
+            .with_inner_size([820.0, 820.0])
+            .with_min_inner_size([700.0, 520.0])
+            .with_title("LensBridge – Control Panel")
+            .with_icon(Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon-256.png")).unwrap_or_default())),
         ..Default::default()
     };
     let cmds2 = cmds.clone();
@@ -425,4 +564,11 @@ pub fn run(
     );
     let _ = cmds2.send(Command::Shutdown);
     r
+}
+
+fn image_from_png(bytes: &[u8]) -> ColorImage {
+    match eframe::icon_data::from_png_bytes(bytes) {
+        Ok(d) => ColorImage::from_rgba_unmultiplied([d.width as usize, d.height as usize], &d.rgba),
+        Err(_) => ColorImage::new([1, 1], vec![Color32::TRANSPARENT]),
+    }
 }

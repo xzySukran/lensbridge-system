@@ -31,9 +31,49 @@ use webrtc::{
     },
 };
 
-/// How long to wait for a missing RTP packet (NACK retransmission) before
-/// giving up on the frame and requesting a keyframe.
-const REORDER_WAIT: Duration = Duration::from_millis(70);
+/// How long to wait for a missing RTP packet (NACK retransmission) before giving
+/// up on the frame and requesting a keyframe. A retransmission needs about one
+/// round trip, so the wait follows the RTT the phone reports: short on a LAN
+/// (less freezing delay), longer over the internet (fewer keyframe stalls).
+const REORDER_WAIT_DEFAULT: Duration = Duration::from_millis(60);
+const REORDER_WAIT_MIN: Duration = Duration::from_millis(25);
+const REORDER_WAIT_MAX: Duration = Duration::from_millis(120);
+
+pub fn reorder_wait(rtt_ms: u32) -> Duration {
+    if rtt_ms == 0 {
+        return REORDER_WAIT_DEFAULT;
+    }
+    Duration::from_millis((rtt_ms as u64 * 3 / 2 + 15).clamp(REORDER_WAIT_MIN.as_millis() as u64, REORDER_WAIT_MAX.as_millis() as u64))
+}
+
+/// Add libwebrtc's start/min bitrate hints to every H.264 `a=fmtp` line of our answer.
+/// The phone (Safari = libwebrtc) then starts encoding near the target bitrate
+/// instead of ramping up from ~300 kbps, so the picture is sharp right away.
+pub fn with_start_bitrate(sdp: &str, target_kbps: u32) -> String {
+    let start = target_kbps.clamp(300, 12_000);
+    let min = (start / 3).max(300);
+    let h264_pts: Vec<String> = sdp
+        .lines()
+        .filter_map(|l| l.strip_prefix("a=rtpmap:"))
+        .filter(|r| r.to_ascii_lowercase().contains(" h264/"))
+        .filter_map(|r| r.split_whitespace().next().map(str::to_string))
+        .collect();
+    let mut out = String::with_capacity(sdp.len() + 128);
+    for line in sdp.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let eol = &line[body.len()..];
+        let is_h264_fmtp = body
+            .strip_prefix("a=fmtp:")
+            .and_then(|r| r.split_whitespace().next())
+            .is_some_and(|pt| h264_pts.iter().any(|p| p == pt));
+        if is_h264_fmtp && !body.contains("x-google-start-bitrate") {
+            out.push_str(&format!("{body};x-google-start-bitrate={start};x-google-min-bitrate={min}{eol}"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
 /// Minimum spacing of keyframe requests.
 const PLI_INTERVAL: Duration = Duration::from_millis(300);
 
@@ -85,7 +125,7 @@ impl PeerConnectionEventHandler for Handler {
 }
 
 async fn receive_loop(track: Arc<dyn TrackRemote>, ssrc: u32, video: VideoPipeline) {
-    let mut reorder = ReorderBuffer::new(REORDER_WAIT);
+    let mut reorder = ReorderBuffer::new(reorder_wait(video.rtt_ms.load(Ordering::Relaxed)));
     let mut asm = Assembler::new();
     let mut ready = Vec::with_capacity(64);
     let mut last_pli: Option<Instant> = None;
@@ -114,6 +154,7 @@ async fn receive_loop(track: Arc<dyn TrackRemote>, ssrc: u32, video: VideoPipeli
             Ok(Some(_)) => {}
             Err(_) => {} // timeout: fall through to poll the reorder buffer
         }
+        reorder.max_wait = reorder_wait(video.rtt_ms.load(Ordering::Relaxed));
         reorder.poll(now, &mut ready);
 
         let mut want_pli = video.need_keyframe.swap(false, Ordering::AcqRel);
@@ -235,5 +276,27 @@ impl Peer {
 
     pub async fn close(&self) {
         let _ = self.pc.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_bitrate_only_on_h264() {
+        let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102 96\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\na=rtpmap:96 VP8/90000\r\na=fmtp:96 x=1\r\n";
+        let out = with_start_bitrate(sdp, 3317);
+        assert!(out.contains("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;x-google-start-bitrate=3317;x-google-min-bitrate=1105\r\n"));
+        assert!(out.contains("a=fmtp:96 x=1\r\n"));
+        assert_eq!(with_start_bitrate(&out, 3317), out, "idempotent");
+    }
+
+    #[test]
+    fn reorder_wait_follows_rtt() {
+        assert_eq!(reorder_wait(0), REORDER_WAIT_DEFAULT);
+        assert_eq!(reorder_wait(4), REORDER_WAIT_MIN);
+        assert_eq!(reorder_wait(40), Duration::from_millis(75));
+        assert_eq!(reorder_wait(500), REORDER_WAIT_MAX);
     }
 }
