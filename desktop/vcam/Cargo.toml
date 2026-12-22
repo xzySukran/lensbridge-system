@@ -1,0 +1,33 @@
+[package]
+name = "lensbridge-vcam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Media Foundation virtual camera source for LensBridge (loaded by the Windows Frame Server)"
+
+[lib]
+name = "lensbridge_vcam"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Compile the Windows code on other OSes for type-checking only.
+check = []
+
+[dependencies]
+lb-frame = { path = "../../crates/lb-frame" }
+windows-core = "0.101"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_KernelStreaming",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }

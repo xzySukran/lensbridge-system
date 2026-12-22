@@ -1,0 +1,37 @@
+# Production stack: Caddy (automatic HTTPS) + LensBridge signaling + coturn (TURN relay).
+#   cd system/server-selfhost/deploy && cp .env.example .env   # edit domain + secret
+#   docker compose --env-file .env up -d --build
+services:
+  lensbridge:
+    build: { context: ../../.., dockerfile: system/server-selfhost/deploy/Dockerfile }
+    restart: unless-stopped
+    environment:
+      LB_TURN: "turn:${LB_DOMAIN}:3478?transport=udp,turn:${LB_DOMAIN}:3478?transport=tcp"
+      LB_TURN_SECRET: "${LB_TURN_SECRET}"
+      RUST_LOG: info
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      LB_DOMAIN: "${LB_DOMAIN}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on: [lensbridge]
+
+  coturn:
+    image: coturn/coturn:4
+    restart: unless-stopped
+    network_mode: host          # TURN needs the real public IP and a UDP port range
+    command:
+      - -c
+      - /etc/coturn/turnserver.conf
+      - --static-auth-secret=${LB_TURN_SECRET}
+      - --realm=${LB_DOMAIN}
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+
+volumes:
+  caddy_data:

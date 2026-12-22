@@ -1,0 +1,6 @@
+# Caddy obtains and renews the TLS certificate automatically.
+# HTTPS is mandatory: Safari only allows camera access on secure origins.
+{$LB_DOMAIN} {
+	encode gzip
+	reverse_proxy lensbridge:8080
+}

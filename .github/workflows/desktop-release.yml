@@ -1,0 +1,29 @@
+# Dipakai bila folder system dijadikan repo sendiri. Tag "desktop-v1.2.3" ->
+# setupinstaller.exe di GitHub Release, lalu memberi tahu repo download-web
+# (variabel DOWNLOAD_WEB_REPO, secret DOWNLOAD_WEB_TOKEN = PAT dengan izin "contents: write").
+name: desktop-release
+on: { push: { tags: ["desktop-v*"] } }
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: pwsh
+        run: ./desktop/build-windows.ps1 -Server "${{ vars.LB_SIGNAL_URL }}" -Phone "${{ vars.LB_PHONE_URL }}" -Update "${{ vars.LB_DOWNLOAD_URL }}latest.json"
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH_TOKEN: ${{ secrets.DOWNLOAD_WEB_TOKEN }}
+        run: |
+          v="${GITHUB_REF_NAME#desktop-v}"
+          [ "$v" = "$(cat VERSION | tr -d '\r\n')" ] || { echo "tag $v != VERSION"; exit 1; }
+          f=target/release/setupinstaller.exe
+          gh release create "$GITHUB_REF_NAME" "$f" --title "LensBridge $v" --notes-file CHANGELOG.md
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/setupinstaller.exe"
+          sha=$(sha256sum "$f" | cut -d' ' -f1); size=$(stat -c %s "$f")
+          GH_TOKEN="$DISPATCH_TOKEN" gh api "repos/${{ vars.DOWNLOAD_WEB_REPO }}/dispatches" \
+            -f event_type=desktop-release \
+            -f "client_payload[version]=$v" -f "client_payload[url]=$url" \
+            -f "client_payload[sha256]=$sha" -F "client_payload[size]=$size"

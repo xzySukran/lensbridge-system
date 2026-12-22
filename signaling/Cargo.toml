@@ -1,0 +1,19 @@
+[package]
+name = "lensbridge-signaling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LensBridge signaling on Cloudflare Workers + Durable Objects (and static hosting of the phone page)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lb-protocol = { path = "../crates/lb-protocol", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+worker = "0.9"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Crypto.getRandomValues for room codes
+getrandom = { version = "0.4", features = ["wasm_js"] }

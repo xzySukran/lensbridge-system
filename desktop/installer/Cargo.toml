@@ -1,0 +1,26 @@
+[package]
+name = "setupinstaller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LensBridge Windows installer: one exe that installs the app and the virtual camera driver"
+build = "build.rs"
+
+[[bin]]
+name = "setupinstaller"
+path = "src/main.rs"
+
+[features]
+# Type-check the Windows code on other OSes.
+check = []
+
+[dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

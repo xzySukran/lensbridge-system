@@ -1,0 +1,33 @@
+# Server signaling LensBridge – menghubungkan aplikasi PC dan halaman iPhone.
+# Worker ini HANYA menangani /ws (tanpa halaman), jadi deploy-nya tidak bertabrakan
+# dengan iphone-web (lensbridge-cam) maupun download-web (lensbridge).
+#   rustup target add wasm32-unknown-unknown
+#   npx wrangler login
+#   npx wrangler deploy            ->  wss://lensbridge-signal.<akun>.workers.dev/ws
+name = "lensbridge-signal"
+main = "build/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[build]
+command = "cargo install -q worker-build@0.9 && worker-build --release"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+# SQLite-backed Durable Objects tersedia di paket Workers Free.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
+
+[vars]
+STUN_URLS = "stun:stun.cloudflare.com:3478"
+# Halaman browser yang boleh memakai server ini (pisahkan dengan koma). Kosong = semua.
+# Aplikasi PC tidak mengirim Origin, jadi tidak terpengaruh.
+ALLOWED_ORIGINS = "https://lensbridge-cam.GANTI-AKUN.workers.dev"
+
+# TURN opsional (Cloudflare Realtime, gratis 1.000 GB/bulan). Buat TURN key di dashboard
+# (Realtime › TURN), lalu:
+#   npx wrangler secret put TURN_KEY_ID
+#   npx wrangler secret put TURN_KEY_API_TOKEN

@@ -1,0 +1,27 @@
+# Dipakai bila folder system dijadikan repo sendiri. Uji e2e membutuhkan repo iphone-web
+# (variabel IPHONE_WEB_REPO, mis. "akun/lensbridge-iphone-web") di folder ../iphone-web.
+name: ci
+on: { push: { branches: [main] }, pull_request: {} }
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: system }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ vars.IPHONE_WEB_REPO }}", path: iphone-web }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - working-directory: system
+        run: |
+          grep -q "^version = \"$(cat VERSION)\"" Cargo.toml
+          cargo test --workspace --exclude lensbridge-vcam --exclude setupinstaller
+          ./tests/run-e2e.sh
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p lensbridge -p lensbridge-vcam
+      - run: cargo build --release -p setupinstaller

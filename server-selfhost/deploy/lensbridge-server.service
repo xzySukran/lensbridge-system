@@ -1,0 +1,22 @@
+# Without Docker: copy the binary to /usr/local/bin and the web/ folder to /srv/lensbridge/web,
+# then put Caddy or nginx with TLS in front of 127.0.0.1:8080.
+[Unit]
+Description=LensBridge signaling server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=lensbridge
+Environment=LB_LISTEN=127.0.0.1:8080
+Environment=LB_WEB_DIR=/srv/lensbridge/web
+Environment=LB_TRUST_PROXY=true
+EnvironmentFile=-/etc/lensbridge.env
+ExecStart=/usr/local/bin/lensbridge-server
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

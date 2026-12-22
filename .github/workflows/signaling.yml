@@ -1,0 +1,20 @@
+# Dipakai bila folder system dijadikan repo sendiri: deploy Worker "lensbridge-signal".
+name: signaling
+on:
+  push: { branches: [main], paths: ["signaling/**", "crates/lb-protocol/**"] }
+  workflow_dispatch: {}
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: signaling } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: wasm32-unknown-unknown }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: cargo test -p lensbridge-signaling
+      - run: npx -y wrangler@4 deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
