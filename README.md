@@ -58,3 +58,8 @@ cargo test --workspace --exclude lensbridge-vcam --exclude setupinstaller
 ```
 
 Type-check kode Windows dari Linux/macOS membutuhkan salinan crate `windows` tanpa `#![cfg(windows)]` (lihat patch di CI). Di Windows cukup `cargo build`.
+
+
+## Lisensi
+
+[MIT](./LICENSE) © 2026 Muhammad Sukran.
